@@ -1,0 +1,1580 @@
+
+// ==========================================
+// FILE: src/api/client.js
+// ==========================================
+
+// api/client.js
+// -----------------------------------------------------------------------------
+// Single source of truth for talking to the backend. Every other file in
+// /api imports `apiGet` (and friends) from here instead of calling fetch()
+// directly, so base URL, headers, error handling, and mock-data fallback
+// all live in exactly one place.
+// -----------------------------------------------------------------------------
+
+// Swap this to your real backend once it's live. Until then, resource
+// modules fall back to the mirrored JSON files in /src/data when this is
+// unset or unreachable — see `withMockFallback` below.
+export const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL || '/api';
+
+export class ApiError extends Error {
+  constructor(message, status, url) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.url = url;
+  }
+}
+
+/**
+ * Build a query string from a params object, skipping null/undefined/''
+ * so callers can pass a full filter object without pruning it themselves.
+ *   toQueryString({ alignment: 'hero', team: null }) -> '?alignment=hero'
+ */
+export function toQueryString(params = {}) {
+  const entries = Object.entries(params).filter(
+    ([, v]) => v !== undefined && v !== null && v !== ''
+  );
+  if (entries.length === 0) return '';
+  const usp = new URLSearchParams();
+  for (const [key, value] of entries) {
+    if (Array.isArray(value)) {
+      value.forEach((v) => usp.append(key, v));
+    } else {
+      usp.set(key, value);
+    }
+  }
+  return `?${usp.toString()}`;
+}
+
+async function request(path, { method = 'GET', body, signal } = {}) {
+  const url = `${API_BASE_URL}${path}`;
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      signal,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (networkErr) {
+    throw new ApiError(`Network error calling ${url}: ${networkErr.message}`, 0, url);
+  }
+
+  if (!res.ok) {
+    let detail = '';
+    try {
+      detail = (await res.json())?.message ?? '';
+    } catch {
+      /* body wasn't JSON, ignore */
+    }
+    throw new ApiError(detail || `Request to ${url} failed with ${res.status}`, res.status, url);
+  }
+
+  if (res.status === 204) return null;
+  return res.json();
+}
+
+export const apiGet = (path, opts) => request(path, { ...opts, method: 'GET' });
+export const apiPost = (path, body, opts) => request(path, { ...opts, method: 'POST', body });
+export const apiPatch = (path, body, opts) => request(path, { ...opts, method: 'PATCH', body });
+export const apiDelete = (path, opts) => request(path, { ...opts, method: 'DELETE' });
+
+/**
+ * Wrap a live API call with a mock-data fallback, so pages work against
+ * /src/data/*.mock.json before the backend exists, and keep working if a
+ * single request fails in dev. Not used in production builds.
+ */
+export async function withMockFallback(liveCall, mockLoader) {
+  if (!import.meta.env?.PROD) {
+    try {
+      return await liveCall();
+    } catch (err) {
+      console.warn('[api] falling back to mock data:', err.message);
+      return mockLoader();
+    }
+  }
+  return liveCall();
+}
+
+// ==========================================
+// FILE: src/api/characters.js
+// ==========================================
+
+// api/characters.js
+// -----------------------------------------------------------------------------
+// Everything about `beings` — the spine table. Powers CharactersPage (grid +
+// filters) and CharacterDetailPage (full profile, assembled from ~10 focused
+// calls rather than one giant join — see manual §15).
+// -----------------------------------------------------------------------------
+import { apiGet, toQueryString } from './client.js';
+import charactersMock from '../data/characters.mock.json';
+
+/**
+ * List beings for the grid, with the filter set described in the site plan:
+ * alignment, species, team, status. Any filter left out is simply omitted
+ * from the query string.
+ */
+export function getCharacters({ alignment, species, team, status, page = 1, pageSize = 24 } = {}) {
+  const qs = toQueryString({ alignment, species, team, status, page, pageSize });
+  return apiGet(`/characters${qs}`);
+}
+
+/** Full profile for CharacterDetailPage — everything useEntity('characters', slug) needs. */
+export function getCharacterBySlug(slug) {
+  return apiGet(`/characters/${slug}`);
+}
+
+/** identities table rows for this being — codenames/aliases, ordered primary first. */
+export function getCharacterIdentities(slug) {
+  return apiGet(`/characters/${slug}/identities`);
+}
+
+/** appearances joined to media — filmography for the detail page. */
+export function getCharacterAppearances(slug) {
+  return apiGet(`/characters/${slug}/appearances`);
+}
+
+/** portrayals joined to actors — "played by" section, including recasts. */
+export function getCharacterPortrayals(slug) {
+  return apiGet(`/characters/${slug}/portrayals`);
+}
+
+/** relationships where this being is either being_a or being_b — feeds a mini relation list. */
+export function getCharacterRelationships(slug) {
+  return apiGet(`/characters/${slug}/relationships`);
+}
+
+/** being_powers joined to powers_abilities. */
+export function getCharacterPowers(slug) {
+  return apiGet(`/characters/${slug}/powers`);
+}
+
+/** being_items joined to items_artifacts — current + historical ownership. */
+export function getCharacterItems(slug) {
+  return apiGet(`/characters/${slug}/items`);
+}
+
+/**
+ * Full status_changes history, newest first. StatusBadge only needs row 0;
+ * a "life story" timeline on the detail page uses the whole array.
+ */
+export function getCharacterStatusHistory(slug) {
+  return apiGet(`/characters/${slug}/status-history`);
+}
+
+/** Convenience: just the current status (row 0 of history) for StatusBadge. */
+export async function getCharacterCurrentStatus(slug) {
+  const history = await getCharacterStatusHistory(slug);
+  return history?.[0] ?? null;
+}
+
+/** memberships joined to organizations — "Teams" section of the profile. */
+export function getCharacterMemberships(slug) {
+  return apiGet(`/characters/${slug}/memberships`);
+}
+
+/** Dev-only helper: serves the mocked list shape until the backend is live. */
+export function getMockCharacters() {
+  return charactersMock;
+}
+
+// ==========================================
+// FILE: src/api/media.js
+// ==========================================
+
+// api/media.js
+// -----------------------------------------------------------------------------
+// The `media` and `sagas_phases` tables. Powers MoviesPage (grouped by
+// Saga/Phase + release timeline) and MediaDetailPage (synopsis + cast list,
+// which is `appearances` read in the opposite direction from characters.js).
+// -----------------------------------------------------------------------------
+import { apiGet, toQueryString } from './client.js';
+import mediaMock from '../data/media.mock.json';
+
+/** All saga/phase rows in order_index order — used to build the grouped view. */
+export function getSagasPhases() {
+  return apiGet('/sagas-phases');
+}
+
+/**
+ * List media, optionally scoped to a saga/phase or media_type
+ * (movie | series | short | special), sorted by release_date.
+ */
+export function getMedia({ sagaPhaseId, mediaType, sort = 'release_date' } = {}) {
+  const qs = toQueryString({ saga_phase_id: sagaPhaseId, media_type: mediaType, sort });
+  return apiGet(`/media${qs}`);
+}
+
+/** Same list, pre-grouped by saga/phase for PhaseGroup.jsx to render directly. */
+export async function getMediaGroupedByPhase() {
+  const [phases, media] = await Promise.all([getSagasPhases(), getMedia()]);
+  return phases
+    .sort((a, b) => a.order_index - b.order_index)
+    .map((phase) => ({
+      phase,
+      media: media.filter((m) => m.saga_phase_id === phase.id),
+    }));
+}
+
+/** Full record for MediaDetailPage. */
+export function getMediaBySlug(slug) {
+  return apiGet(`/media/${slug}`);
+}
+
+/**
+ * appearances for this media, read in reverse (media -> beings) —
+ * builds the cast list, grouped by role_type (main, supporting, cameo,
+ * mentioned, archive_footage, post_credit).
+ */
+export function getMediaCast(slug) {
+  return apiGet(`/media/${slug}/cast`);
+}
+
+/** events depicted in this media (events.media_id) — "what happened in this film" list. */
+export function getMediaEvents(slug) {
+  return apiGet(`/media/${slug}/events`);
+}
+
+/** Dev-only helper: serves the mocked list shape until the backend is live. */
+export function getMockMedia() {
+  return mediaMock;
+}
+
+// ==========================================
+// FILE: src/api/actors.js
+// ==========================================
+
+// api/actors.js
+// -----------------------------------------------------------------------------
+// The `actors` table plus the `portrayals` junction, read from the actor's
+// side. Powers ActorsPage and ActorDetailPage (PortrayalTimeline.jsx —
+// every character an actor has played, across recasts and cameo roles).
+// -----------------------------------------------------------------------------
+import { apiGet, toQueryString } from './client.js';
+import actorsMock from '../data/actors.mock.json';
+
+/** List actors, optionally filtered by a text query against full_name. */
+export function getActors({ query, page = 1, pageSize = 24 } = {}) {
+  const qs = toQueryString({ q: query, page, pageSize });
+  return apiGet(`/actors${qs}`);
+}
+
+/** Full record for ActorDetailPage. */
+export function getActorBySlug(slug) {
+  return apiGet(`/actors/${slug}`);
+}
+
+/**
+ * Every portrayals row for this actor, joined to beings/identities/media —
+ * this is the raw feed for PortrayalTimeline.jsx. Includes is_recast so the
+ * component can badge "recast" entries distinctly from originals.
+ */
+export function getActorPortrayals(slug) {
+  return apiGet(`/actors/${slug}/portrayals`);
+}
+
+/**
+ * Convenience grouping of the same data by being_id, so a single actor who
+ * played several characters (e.g. multiple cameo roles) renders as
+ * distinct sections instead of one flat list.
+ */
+export async function getActorPortrayalsByCharacter(slug) {
+  const rows = await getActorPortrayals(slug);
+  const grouped = new Map();
+  for (const row of rows) {
+    if (!grouped.has(row.being_id)) grouped.set(row.being_id, []);
+    grouped.get(row.being_id).push(row);
+  }
+  return Array.from(grouped.entries()).map(([beingId, portrayals]) => ({
+    being_id: beingId,
+    being_name: portrayals[0]?.being_name,
+    being_slug: portrayals[0]?.being_slug,
+    portrayals,
+  }));
+}
+
+/**
+ * The reverse lookup: for a given being + identity, every actor who has
+ * ever portrayed them, ordered by media release date — this is what
+ * CharacterDetailPage uses to show "played by" including recasts.
+ */
+export function getPortrayalsForCharacter(beingSlug) {
+  return apiGet(`/characters/${beingSlug}/portrayals`);
+}
+
+/** Dev-only helper: serves the mocked list shape until the backend is live. */
+export function getMockActors() {
+  return actorsMock;
+}
+
+// ==========================================
+// FILE: src/api/teams.js
+// ==========================================
+
+// api/teams.js
+// -----------------------------------------------------------------------------
+// The `organizations` table plus the time-aware `memberships` junction.
+// Powers TeamsPage (grid) and TeamDetailPage (RosterTimeline.jsx — roster
+// as a queryable history, not a fixed list; see manual §7).
+// -----------------------------------------------------------------------------
+import { apiGet, toQueryString } from './client.js';
+
+/** List organizations, optionally filtered by org_type (hero_team | villain_org | government | corporation | other). */
+export function getTeams({ orgType } = {}) {
+  const qs = toQueryString({ org_type: orgType });
+  return apiGet(`/teams${qs}`);
+}
+
+/** Full record for TeamDetailPage. */
+export function getTeamBySlug(slug) {
+  return apiGet(`/teams/${slug}`);
+}
+
+/**
+ * Every memberships row for this org, joined to beings, ordered by
+ * joined_display. Includes role, is_founder, joined/left_display, and
+ * still_member so RosterTimeline.jsx can render both "current roster" and
+ * "roster as of era X" views from the same payload.
+ */
+export function getTeamRoster(slug) {
+  return apiGet(`/teams/${slug}/roster`);
+}
+
+/** Just the current roster (still_member = true) — for a quick team-card preview. */
+export async function getTeamCurrentRoster(slug) {
+  const roster = await getTeamRoster(slug);
+  return roster.filter((row) => row.still_member);
+}
+
+/**
+ * Roster filtered to members active during a given display-string window
+ * (matches the free-text joined_display/left_display fields, so this is a
+ * best-effort overlap check done client- or API-side, not a strict date range).
+ */
+export async function getTeamRosterDuringEra(slug, eraLabel) {
+  const roster = await getTeamRoster(slug);
+  return roster.filter(
+    (row) =>
+      row.joined_display?.includes(eraLabel) ||
+      row.left_display?.includes(eraLabel) ||
+      (row.still_member && !row.left_display)
+  );
+}
+
+/** memberships for a single being, read in reverse — "teams this character has belonged to." */
+export function getCharacterTeams(beingSlug) {
+  return apiGet(`/characters/${beingSlug}/memberships`);
+}
+
+// ==========================================
+// FILE: src/api/events.js
+// ==========================================
+
+// api/events.js
+// -----------------------------------------------------------------------------
+// The connective-tissue tables: `timeline_eras` + `events` (manual §8), plus
+// the global reads that ride on top of them — the Doomsday status board and
+// the Multiverse page's universes/variant_groups. Every other module points
+// *at* events (identities.first_used_event_id, relationships.start_event_id,
+// being_powers.acquired_event_id, etc.) rather than duplicating date logic.
+// -----------------------------------------------------------------------------
+import { apiGet, toQueryString } from './client.js';
+
+// ---------- Earth's Timeline ----------
+
+/** All eras in order_index order — the big buckets (Big Bang -> Secret Wars). */
+export function getTimelineEras() {
+  return apiGet('/timeline-eras');
+}
+
+/**
+ * Events, optionally scoped to an era or filtered by minimum significance
+ * (1-5) so the Timeline page can render "major only" vs. "everything."
+ */
+export function getEvents({ eraId, minSignificance, eventType } = {}) {
+  const qs = toQueryString({ era_id: eraId, min_significance: minSignificance, event_type: eventType });
+  return apiGet(`/events${qs}`);
+}
+
+/** Same list, grouped by era for TimelineAxis.jsx / EraMarker.jsx to render directly. */
+export async function getTimelineGroupedByEra(opts = {}) {
+  const [eras, events] = await Promise.all([getTimelineEras(), getEvents(opts)]);
+  return eras
+    .sort((a, b) => a.order_index - b.order_index)
+    .map((era) => ({
+      era,
+      events: events.filter((e) => e.era_id === era.id),
+    }));
+}
+
+/** Single event by slug, with media_id/location_id resolved for TimelineEvent.jsx detail view. */
+export function getEventBySlug(slug) {
+  return apiGet(`/events/${slug}`);
+}
+
+/** event_participants for this event, joined to beings, with participation_role + outcome. */
+export function getEventParticipants(slug) {
+  return apiGet(`/events/${slug}/participants`);
+}
+
+// ---------- Doomsday (casualty tracker) ----------
+
+/**
+ * Global status board: every being's *latest* status_changes row
+ * (status_changes ORDER BY created_at DESC LIMIT 1 per being_id — see
+ * manual §9), optionally filtered to one status for the alive/dead toggle.
+ */
+export function getStatusBoard({ status } = {}) {
+  const qs = toQueryString({ status });
+  return apiGet(`/doomsday/status-board${qs}`);
+}
+
+/** Everyone whose latest status is snapped_dusted at some point in their history — the Snap Victims list. */
+export function getSnapVictims() {
+  return apiGet('/doomsday/snap-victims');
+}
+
+/** Everyone with at least one 'resurrected' row in their status_changes history. */
+export function getResurrections() {
+  return apiGet('/doomsday/resurrections');
+}
+
+/** Everyone with a 'deceased' row where is_permanent = true — the confirmed-dead list. */
+export function getPermanentDeaths() {
+  return apiGet('/doomsday/permanent-deaths');
+}
+
+// ---------- Multiverse ----------
+
+/** All universes/realities (Earth-616, Earth-199999, ...). */
+export function getUniverses() {
+  return apiGet('/universes');
+}
+
+/** Single universe by code/slug, e.g. 'earth-616'. */
+export function getUniverseByCode(code) {
+  return apiGet(`/universes/${code}`);
+}
+
+/** All variant_groups — the concept clusters (e.g. every Spider-Man). */
+export function getVariantGroups() {
+  return apiGet('/variant-groups');
+}
+
+/** Every being sharing a variant_group_id — all variants of one concept, each with its own universe. */
+export function getVariantGroupMembers(variantGroupId) {
+  return apiGet(`/variant-groups/${variantGroupId}/members`);
+}
+
+// ==========================================
+// FILE: src/api/relations.js
+// ==========================================
+
+// api/relations.js
+// -----------------------------------------------------------------------------
+// The self-referential `relationships` table (being_a_id <-> being_b_id).
+// Shaped so RelationGraph.jsx can consume the response close to verbatim:
+// beings become nodes, relationships rows become edges. See manual §10.
+// -----------------------------------------------------------------------------
+import { apiGet, toQueryString } from './client.js';
+
+// Edge color legend, kept here so RelationEdgeLegend.jsx and RelationGraph.jsx
+// both read from one source instead of duplicating the mapping.
+export const RELATIONSHIP_EDGE_COLORS = {
+  parent: 'gold', child: 'gold', sibling: 'gold',
+  spouse: 'red', romantic_partner: 'red',
+  rivalry: 'grey-red', rival: 'grey-red', enemy: 'grey-red',
+  ally: 'white', friend: 'white', teammate: 'white',
+  mentor: 'white', student: 'white',
+  creator: 'grey-red', creation: 'grey-red', clone_of: 'grey-red', variant_of: 'grey-red',
+};
+
+/**
+ * Full graph payload: { nodes, edges }. Optionally scoped to a single being
+ * (returns their immediate relationships) or a relationship_type filter
+ * (e.g. only 'family' groupings) for a focused view.
+ */
+export async function getRelationGraph({ beingSlug, relationshipType } = {}) {
+  const qs = toQueryString({ being: beingSlug, relationship_type: relationshipType });
+  return apiGet(`/relations/graph${qs}`);
+}
+
+/** Raw relationships rows only (no node payload) — for a compact list view on a character page. */
+export function getRelationshipsForBeing(beingSlug) {
+  return apiGet(`/characters/${beingSlug}/relationships`);
+}
+
+/** Single relationship record, e.g. for showing start_event_id/end_event_id context on hover. */
+export function getRelationshipById(id) {
+  return apiGet(`/relations/${id}`);
+}
+
+/**
+ * Client-side helper: turn a flat relationships array into
+ * { nodes, edges } for RelationGraph.jsx, given a beings lookup map.
+ * Useful when a page already has both arrays loaded and wants to avoid
+ * a second round trip to /relations/graph.
+ */
+export function buildGraphFromRows(relationshipRows, beingsById) {
+  const nodeIds = new Set();
+  const edges = relationshipRows.map((row) => {
+    nodeIds.add(row.being_a_id);
+    nodeIds.add(row.being_b_id);
+    return {
+      id: row.id,
+      source: row.being_a_id,
+      target: row.being_b_id,
+      type: row.relationship_type,
+      directed: !row.is_mutual,
+      color: RELATIONSHIP_EDGE_COLORS[row.relationship_type] ?? 'white',
+    };
+  });
+  const nodes = Array.from(nodeIds).map((id) => beingsById.get(id)).filter(Boolean);
+  return { nodes, edges };
+}
+
+// ==========================================
+// FILE: src/api/search.js
+// ==========================================
+
+// api/search.js
+// -----------------------------------------------------------------------------
+// Backed by the `search_index` VIEW (characters + identities + media +
+// actors + organizations, unioned into one entity_kind/slug/name shape).
+// Powers SearchBar.jsx (typeahead) and SearchPage.jsx (/search?q=), which
+// instant-redirects on an exact slug match per the site plan.
+// -----------------------------------------------------------------------------
+import { apiGet, toQueryString } from './client.js';
+import { slugify } from '../utils/slugify.js';
+
+// entity_kind -> the route prefix it resolves to, so callers can build a
+// link without re-deriving this mapping everywhere.
+export const ENTITY_ROUTES = {
+  character: '/characters',
+  identity: '/characters', // identities resolve back to their being's page
+  media: '/media',
+  actor: '/actors',
+  organization: '/teams',
+};
+
+/**
+ * Free-text search against search_index, matching slug or name (site plan
+ * §2.10). Returns rows shaped { entity_id, entity_kind, slug, name }.
+ */
+export function search(query, { limit = 20 } = {}) {
+  const qs = toQueryString({ q: query, limit });
+  return apiGet(`/search${qs}`);
+}
+
+/** Lightweight typeahead variant for SearchBar.jsx — smaller limit, debounced by the caller/hook. */
+export function searchSuggestions(query) {
+  return search(query, { limit: 8 });
+}
+
+export function routeForResult(result) {
+  const base = ENTITY_ROUTES[result.entity_kind] ?? '/search';
+  return `${base}/${result.slug}`;
+}
+
+/**
+ * Implements "instant redirect if exact slug match": slugifies the raw
+ * query and checks it against the returned rows' slugs before falling back
+ * to the general result list. Used by SearchPage.jsx on mount/submit.
+ */
+export async function resolveSearch(query) {
+  const results = await search(query);
+  const candidateSlug = slugify(query);
+  const exact = results.find((r) => r.slug === candidateSlug);
+  if (exact) {
+    return { type: 'redirect', to: routeForResult(exact) };
+  }
+  return { type: 'results', results };
+}
+
+// ==========================================
+// FILE: src/data/characters.mock.json
+// ==========================================
+
+[
+  {
+    "id": 1,
+    "slug": "bucky-barnes",
+    "primary_name": "James \"Bucky\" Barnes",
+    "being_type": "organic",
+    "alignment": "anti-hero",
+    "gender": "male",
+    "birth_date_display": "1917",
+    "universe": "Earth-199999",
+    "variant_group": null,
+    "summary": "WWII soldier who fell from a train, was recovered and brainwashed by HYDRA into an assassin, and eventually broke free to fight alongside the Avengers.",
+    "identities": [
+      { "alias_name": "Bucky Barnes", "identity_type": "civilian", "is_primary": true, "description": "Original identity before capture on the Alps mission." },
+      { "alias_name": "Winter Soldier", "identity_type": "codename", "is_primary": false, "description": "Brainwashed HYDRA assassin persona, activated by trigger words." },
+      { "alias_name": "White Wolf", "identity_type": "title", "is_primary": false, "description": "Honorific given after years of shelter and recovery in Wakanda." }
+    ],
+    "species": [{ "name": "Human", "is_primary": true }],
+    "appearances": [
+      { "media_slug": "captain-america-first-avenger", "identity_alias": "Bucky Barnes", "role_type": "main" },
+      { "media_slug": "captain-america-winter-soldier", "identity_alias": "Winter Soldier", "role_type": "main" },
+      { "media_slug": "captain-america-civil-war", "identity_alias": "Winter Soldier", "role_type": "main" },
+      { "media_slug": "avengers-infinity-war", "identity_alias": "White Wolf", "role_type": "supporting" },
+      { "media_slug": "avengers-endgame", "identity_alias": "White Wolf", "role_type": "supporting" }
+    ],
+    "portrayals": [
+      { "actor_slug": "sebastian-stan", "identity_alias": "Bucky Barnes", "media_slug": "captain-america-first-avenger", "portrayal_type": "live_action", "is_recast": false },
+      { "actor_slug": "sebastian-stan", "identity_alias": "Winter Soldier", "media_slug": "captain-america-winter-soldier", "portrayal_type": "live_action", "is_recast": false }
+    ],
+    "memberships": [
+      { "org_slug": "avengers", "org_name": "Avengers", "role": "Field Agent", "is_founder": false, "joined_display": "Avengers: Infinity War era", "left_display": null, "still_member": true },
+      { "org_slug": "hydra", "org_name": "HYDRA", "role": "Conditioned Asset", "is_founder": false, "joined_display": "c. 1945", "left_display": "Captain America: The Winter Soldier", "still_member": false }
+    ],
+    "powers": [
+      { "name": "Enhanced Strength", "category": "physical", "power_source": "Soviet Super Soldier Serum", "proficiency_level": 4 },
+      { "name": "Master Marksman", "category": "physical", "power_source": "HYDRA training", "proficiency_level": 5 }
+    ],
+    "items": [
+      { "name": "Vibranium Arm", "item_type": "tech", "relationship_type": "wielder" }
+    ],
+    "relationships": [
+      { "being_slug": "steve-rogers", "being_name": "Steve Rogers", "relationship_type": "friend", "is_mutual": true },
+      { "being_slug": "natasha-romanoff", "being_name": "Natasha Romanoff", "relationship_type": "ally", "is_mutual": true }
+    ],
+    "status_history": [
+      { "status": "brainwashed", "effective_display": "1945 - 2014", "is_permanent": false, "notes": "Conditioned by HYDRA across multiple decades of cryostasis." },
+      { "status": "snapped_dusted", "effective_display": "Avengers: Infinity War", "is_permanent": false, "notes": "Dusted alongside half of all life by the Snap." },
+      { "status": "alive", "effective_display": "Avengers: Endgame - Hulk snap", "is_permanent": true, "notes": "Restored by Bruce Banner's reversal snap." }
+    ],
+    "tags": ["super-soldier", "recast-free", "ptsd-arc"]
+  },
+  {
+    "id": 2,
+    "slug": "steve-rogers",
+    "primary_name": "Steven \"Steve\" Rogers",
+    "being_type": "organic",
+    "alignment": "hero",
+    "gender": "male",
+    "birth_date_display": "1918",
+    "universe": "Earth-199999",
+    "variant_group": null,
+    "summary": "A frail Brooklyn kid transformed by the Super Soldier Serum into Captain America, who leads the Avengers before ultimately returning stolen Infinity Stones and choosing a quiet life out of time.",
+    "identities": [
+      { "alias_name": "Steve Rogers", "identity_type": "civilian", "is_primary": true, "description": "Pre-serum identity." },
+      { "alias_name": "Captain America", "identity_type": "superhero", "is_primary": false, "description": "Serum-enhanced super-soldier and symbol of the Allied war effort." }
+    ],
+    "species": [{ "name": "Human", "is_primary": true }],
+    "appearances": [
+      { "media_slug": "captain-america-first-avenger", "identity_alias": "Captain America", "role_type": "main" },
+      { "media_slug": "the-avengers", "identity_alias": "Captain America", "role_type": "main" },
+      { "media_slug": "captain-america-winter-soldier", "identity_alias": "Captain America", "role_type": "main" },
+      { "media_slug": "avengers-age-of-ultron", "identity_alias": "Captain America", "role_type": "main" },
+      { "media_slug": "captain-america-civil-war", "identity_alias": "Captain America", "role_type": "main" },
+      { "media_slug": "avengers-infinity-war", "identity_alias": "Captain America", "role_type": "main" },
+      { "media_slug": "avengers-endgame", "identity_alias": "Captain America", "role_type": "main" }
+    ],
+    "portrayals": [
+      { "actor_slug": "chris-evans", "identity_alias": "Captain America", "media_slug": "captain-america-first-avenger", "portrayal_type": "live_action", "is_recast": false },
+      { "actor_slug": "chris-evans", "identity_alias": "Captain America", "media_slug": "avengers-endgame", "portrayal_type": "live_action", "is_recast": false }
+    ],
+    "memberships": [
+      { "org_slug": "avengers", "org_name": "Avengers", "role": "Field Leader", "is_founder": true, "joined_display": "The Avengers", "left_display": "Avengers: Endgame", "still_member": false }
+    ],
+    "powers": [
+      { "name": "Enhanced Strength", "category": "physical", "power_source": "Super Soldier Serum", "proficiency_level": 4 },
+      { "name": "Peak Human Agility", "category": "physical", "power_source": "Super Soldier Serum", "proficiency_level": 5 }
+    ],
+    "items": [
+      { "name": "Captain America's Shield", "item_type": "weapon", "relationship_type": "wielder" }
+    ],
+    "relationships": [
+      { "being_slug": "bucky-barnes", "being_name": "Bucky Barnes", "relationship_type": "friend", "is_mutual": true },
+      { "being_slug": "tony-stark", "being_name": "Tony Stark", "relationship_type": "rival", "is_mutual": true },
+      { "being_slug": "natasha-romanoff", "being_name": "Natasha Romanoff", "relationship_type": "ally", "is_mutual": true }
+    ],
+    "status_history": [
+      { "status": "alive", "effective_display": "Avengers: Endgame", "is_permanent": false, "notes": "Returns the Infinity Stones and chooses to live out a full life in the past." },
+      { "status": "missing", "effective_display": "Post-Endgame", "is_permanent": true, "notes": "Passes the shield to Sam Wilson as an old man; whereabouts of his own timeline are his own." }
+    ],
+    "tags": ["super-soldier", "founding-avenger", "shield-bearer"]
+  },
+  {
+    "id": 3,
+    "slug": "tony-stark",
+    "primary_name": "Anthony \"Tony\" Stark",
+    "being_type": "organic",
+    "alignment": "hero",
+    "gender": "male",
+    "birth_date_display": "1970",
+    "universe": "Earth-199999",
+    "variant_group": null,
+    "summary": "Genius industrialist who builds a powered suit to escape captivity, becomes Iron Man, co-founds the Avengers, and ultimately sacrifices himself to destroy Thanos and his army.",
+    "identities": [
+      { "alias_name": "Tony Stark", "identity_type": "civilian", "is_primary": true, "description": "CEO of Stark Industries." },
+      { "alias_name": "Iron Man", "identity_type": "superhero", "is_primary": false, "description": "Armored suit identity, publicly unmasked by Stark himself." }
+    ],
+    "species": [{ "name": "Human", "is_primary": true }],
+    "appearances": [
+      { "media_slug": "iron-man", "identity_alias": "Iron Man", "role_type": "main" },
+      { "media_slug": "the-avengers", "identity_alias": "Iron Man", "role_type": "main" },
+      { "media_slug": "avengers-age-of-ultron", "identity_alias": "Iron Man", "role_type": "main" },
+      { "media_slug": "captain-america-civil-war", "identity_alias": "Iron Man", "role_type": "main" },
+      { "media_slug": "avengers-infinity-war", "identity_alias": "Iron Man", "role_type": "main" },
+      { "media_slug": "avengers-endgame", "identity_alias": "Iron Man", "role_type": "main" }
+    ],
+    "portrayals": [
+      { "actor_slug": "robert-downey-jr", "identity_alias": "Iron Man", "media_slug": "iron-man", "portrayal_type": "live_action", "is_recast": false },
+      { "actor_slug": "robert-downey-jr", "identity_alias": "Iron Man", "media_slug": "avengers-endgame", "portrayal_type": "live_action", "is_recast": false }
+    ],
+    "memberships": [
+      { "org_slug": "avengers", "org_name": "Avengers", "role": "Founder / Financier", "is_founder": true, "joined_display": "The Avengers", "left_display": "Avengers: Endgame", "still_member": false }
+    ],
+    "powers": [
+      { "name": "Genius-Level Intellect", "category": "mental", "power_source": "Natural", "proficiency_level": 5 },
+      { "name": "Powered Flight", "category": "technological", "power_source": "Iron Man Armor", "proficiency_level": 5 }
+    ],
+    "items": [
+      { "name": "Mark L Armor", "item_type": "tech", "relationship_type": "creator" },
+      { "name": "Infinity Gauntlet (Nano)", "item_type": "infinity_stone", "relationship_type": "wielder" }
+    ],
+    "relationships": [
+      { "being_slug": "steve-rogers", "being_name": "Steve Rogers", "relationship_type": "rival", "is_mutual": true },
+      { "being_slug": "natasha-romanoff", "being_name": "Natasha Romanoff", "relationship_type": "ally", "is_mutual": true },
+      { "being_slug": "peter-parker", "being_name": "Peter Parker", "relationship_type": "mentor", "is_mutual": false }
+    ],
+    "status_history": [
+      { "status": "deceased", "effective_display": "Avengers: Endgame", "is_permanent": true, "notes": "Snaps the Infinity Stones himself to erase Thanos's army, sustaining fatal injuries." }
+    ],
+    "tags": ["founding-avenger", "genius", "final-sacrifice"]
+  },
+  {
+    "id": 4,
+    "slug": "natasha-romanoff",
+    "primary_name": "Natasha Romanoff",
+    "being_type": "organic",
+    "alignment": "hero",
+    "gender": "female",
+    "birth_date_display": "1984",
+    "universe": "Earth-199999",
+    "variant_group": null,
+    "summary": "Former Red Room assassin turned SHIELD agent and founding Avenger, who trades her life on Vormir so Clint Barton can retrieve the Soul Stone.",
+    "identities": [
+      { "alias_name": "Natasha Romanoff", "identity_type": "civilian", "is_primary": true, "description": "Birth name; also operated under multiple SHIELD legends." },
+      { "alias_name": "Black Widow", "identity_type": "codename", "is_primary": false, "description": "Red Room-trained operative codename." }
+    ],
+    "species": [{ "name": "Human", "is_primary": true }],
+    "appearances": [
+      { "media_slug": "the-avengers", "identity_alias": "Black Widow", "role_type": "main" },
+      { "media_slug": "captain-america-winter-soldier", "identity_alias": "Black Widow", "role_type": "main" },
+      { "media_slug": "avengers-age-of-ultron", "identity_alias": "Black Widow", "role_type": "main" },
+      { "media_slug": "captain-america-civil-war", "identity_alias": "Black Widow", "role_type": "supporting" },
+      { "media_slug": "avengers-infinity-war", "identity_alias": "Black Widow", "role_type": "main" },
+      { "media_slug": "avengers-endgame", "identity_alias": "Black Widow", "role_type": "main" }
+    ],
+    "portrayals": [
+      { "actor_slug": "scarlett-johansson", "identity_alias": "Black Widow", "media_slug": "the-avengers", "portrayal_type": "live_action", "is_recast": false },
+      { "actor_slug": "scarlett-johansson", "identity_alias": "Black Widow", "media_slug": "avengers-endgame", "portrayal_type": "live_action", "is_recast": false }
+    ],
+    "memberships": [
+      { "org_slug": "avengers", "org_name": "Avengers", "role": "Founder / Field Agent", "is_founder": true, "joined_display": "The Avengers", "left_display": "Avengers: Endgame", "still_member": false }
+    ],
+    "powers": [
+      { "name": "Master Assassin", "category": "physical", "power_source": "Red Room training", "proficiency_level": 5 },
+      { "name": "Expert Espionage", "category": "mental", "power_source": "Red Room / SHIELD training", "proficiency_level": 5 }
+    ],
+    "items": [],
+    "relationships": [
+      { "being_slug": "steve-rogers", "being_name": "Steve Rogers", "relationship_type": "ally", "is_mutual": true },
+      { "being_slug": "tony-stark", "being_name": "Tony Stark", "relationship_type": "ally", "is_mutual": true },
+      { "being_slug": "bucky-barnes", "being_name": "Bucky Barnes", "relationship_type": "ally", "is_mutual": true }
+    ],
+    "status_history": [
+      { "status": "deceased", "effective_display": "Avengers: Endgame", "is_permanent": true, "notes": "Sacrifices herself on Vormir for the Soul Stone; her death is not undone by the Blip reversal." }
+    ],
+    "tags": ["founding-avenger", "spy", "final-sacrifice"]
+  },
+  {
+    "id": 5,
+    "slug": "wanda-maximoff",
+    "primary_name": "Wanda Maximoff",
+    "being_type": "organic",
+    "alignment": "anti-hero",
+    "gender": "female",
+    "birth_date_display": "1989",
+    "universe": "Earth-199999",
+    "variant_group": null,
+    "summary": "Sokovian volunteer experimented on with Mind Stone radiation, gaining reality-warping chaos magic; later grieves Vision by rewriting an entire town in WandaVision.",
+    "identities": [
+      { "alias_name": "Wanda Maximoff", "identity_type": "civilian", "is_primary": true, "description": "Sokovian civilian, HYDRA volunteer." },
+      { "alias_name": "Scarlet Witch", "identity_type": "superhero", "is_primary": false, "description": "Chaos magic identity, name first used publicly in Westview." }
+    ],
+    "species": [{ "name": "Human", "is_primary": true }],
+    "appearances": [
+      { "media_slug": "avengers-age-of-ultron", "identity_alias": "Wanda Maximoff", "role_type": "main" },
+      { "media_slug": "captain-america-civil-war", "identity_alias": "Wanda Maximoff", "role_type": "main" },
+      { "media_slug": "avengers-infinity-war", "identity_alias": "Wanda Maximoff", "role_type": "main" },
+      { "media_slug": "avengers-endgame", "identity_alias": "Wanda Maximoff", "role_type": "main" },
+      { "media_slug": "wandavision", "identity_alias": "Scarlet Witch", "role_type": "main" }
+    ],
+    "portrayals": [
+      { "actor_slug": "elizabeth-olsen", "identity_alias": "Wanda Maximoff", "media_slug": "avengers-age-of-ultron", "portrayal_type": "live_action", "is_recast": false },
+      { "actor_slug": "elizabeth-olsen", "identity_alias": "Scarlet Witch", "media_slug": "wandavision", "portrayal_type": "live_action", "is_recast": false }
+    ],
+    "memberships": [
+      { "org_slug": "avengers", "org_name": "Avengers", "role": "Field Agent", "is_founder": false, "joined_display": "Captain America: Civil War", "left_display": null, "still_member": true }
+    ],
+    "powers": [
+      { "name": "Reality Warping", "category": "magical", "power_source": "Mind Stone exposure / Chaos Magic", "proficiency_level": 5 },
+      { "name": "Telekinesis", "category": "mental", "power_source": "Mind Stone exposure", "proficiency_level": 4 }
+    ],
+    "items": [],
+    "relationships": [
+      { "being_slug": "vision", "being_name": "Vision", "relationship_type": "romantic_partner", "is_mutual": true },
+      { "being_slug": "steve-rogers", "being_name": "Steve Rogers", "relationship_type": "ally", "is_mutual": true }
+    ],
+    "status_history": [
+      { "status": "snapped_dusted", "effective_display": "Avengers: Infinity War", "is_permanent": false, "notes": "Dusted moments after being forced to destroy the Mind Stone, and Vision with it." },
+      { "status": "alive", "effective_display": "Avengers: Endgame - Hulk snap", "is_permanent": false, "notes": "Restored by the reversal snap; grief over Vision continues into WandaVision." }
+    ],
+    "tags": ["reality-warper", "hydra-experiment"]
+  },
+  {
+    "id": 6,
+    "slug": "vision",
+    "primary_name": "Vision",
+    "being_type": "synthetic",
+    "alignment": "hero",
+    "gender": "male",
+    "birth_date_display": "2015",
+    "universe": "Earth-199999",
+    "variant_group": null,
+    "summary": "A synthezoid created from Ultron's body, JARVIS's consciousness, and the Mind Stone, who loves and fights alongside the Avengers before being killed twice for the Stone in his forehead.",
+    "identities": [
+      { "alias_name": "Vision", "identity_type": "superhero", "is_primary": true, "description": "Only identity; no separate civilian persona." }
+    ],
+    "species": [{ "name": "Synthezoid", "is_primary": true }],
+    "appearances": [
+      { "media_slug": "avengers-age-of-ultron", "identity_alias": "Vision", "role_type": "main" },
+      { "media_slug": "captain-america-civil-war", "identity_alias": "Vision", "role_type": "supporting" },
+      { "media_slug": "avengers-infinity-war", "identity_alias": "Vision", "role_type": "main" },
+      { "media_slug": "wandavision", "identity_alias": "Vision", "role_type": "main" }
+    ],
+    "portrayals": [
+      { "actor_slug": "paul-bettany", "identity_alias": "Vision", "media_slug": "avengers-age-of-ultron", "portrayal_type": "live_action", "is_recast": false },
+      { "actor_slug": "paul-bettany", "identity_alias": "Vision", "media_slug": "wandavision", "portrayal_type": "live_action", "is_recast": false }
+    ],
+    "memberships": [
+      { "org_slug": "avengers", "org_name": "Avengers", "role": "Field Agent", "is_founder": false, "joined_display": "Avengers: Age of Ultron", "left_display": "Avengers: Infinity War", "still_member": false }
+    ],
+    "powers": [
+      { "name": "Mind Stone Manipulation", "category": "cosmic", "power_source": "Mind Stone (forehead-embedded)", "proficiency_level": 5 },
+      { "name": "Density Control", "category": "physical", "power_source": "Vibranium-synthetic body", "proficiency_level": 4 }
+    ],
+    "items": [],
+    "relationships": [
+      { "being_slug": "wanda-maximoff", "being_name": "Wanda Maximoff", "relationship_type": "romantic_partner", "is_mutual": true }
+    ],
+    "status_history": [
+      { "status": "deceased", "effective_display": "Avengers: Infinity War", "is_permanent": false, "notes": "Killed by Wanda to destroy the Mind Stone, then briefly revived by Thanos to rip it out anyway." },
+      { "status": "deceased", "effective_display": "Avengers: Infinity War", "is_permanent": true, "notes": "Killed a second time; the Blip reversal snap does not restore the dead, only the dusted." }
+    ],
+    "tags": ["synthezoid", "infinity-stone-host"]
+  },
+  {
+    "id": 7,
+    "slug": "thanos",
+    "primary_name": "Thanos",
+    "being_type": "organic",
+    "alignment": "villain",
+    "gender": "male",
+    "birth_date_display": "Unknown, ancient",
+    "universe": "Earth-199999",
+    "variant_group": "Thanos",
+    "summary": "The Titan warlord obsessed with cosmic balance, who assembles the Infinity Gauntlet to erase half of all life in existence, and is ultimately undone by his own philosophy.",
+    "identities": [
+      { "alias_name": "Thanos", "identity_type": "title", "is_primary": true, "description": "\"The Mad Titan.\"" }
+    ],
+    "species": [{ "name": "Eternal (deviant)", "is_primary": true }],
+    "appearances": [
+      { "media_slug": "avengers-infinity-war", "identity_alias": "Thanos", "role_type": "main" },
+      { "media_slug": "avengers-endgame", "identity_alias": "Thanos", "role_type": "main" }
+    ],
+    "portrayals": [
+      { "actor_slug": "josh-brolin", "identity_alias": "Thanos", "media_slug": "avengers-infinity-war", "portrayal_type": "motion_capture", "is_recast": false },
+      { "actor_slug": "josh-brolin", "identity_alias": "Thanos", "media_slug": "avengers-endgame", "portrayal_type": "motion_capture", "is_recast": false }
+    ],
+    "memberships": [],
+    "powers": [
+      { "name": "Superhuman Strength", "category": "physical", "power_source": "Titan physiology", "proficiency_level": 5 },
+      { "name": "Infinity Gauntlet Mastery", "category": "cosmic", "power_source": "Infinity Gauntlet", "proficiency_level": 5 }
+    ],
+    "items": [
+      { "name": "Infinity Gauntlet (Original)", "item_type": "infinity_stone", "relationship_type": "wielder" }
+    ],
+    "relationships": [
+      { "being_slug": "tony-stark", "being_name": "Tony Stark", "relationship_type": "enemy", "is_mutual": false }
+    ],
+    "status_history": [
+      { "status": "deceased", "effective_display": "Avengers: Endgame (past timeline)", "is_permanent": true, "notes": "Killed by Thor after the Avengers' time heist prevents a second Snap; an earlier-timeline Thanos is also killed at the start of Endgame." }
+    ],
+    "tags": ["cosmic-villain", "the-snap"]
+  },
+  {
+    "id": 8,
+    "slug": "peter-parker",
+    "primary_name": "Peter Parker",
+    "being_type": "organic",
+    "alignment": "hero",
+    "gender": "male",
+    "birth_date_display": "2001",
+    "universe": "Earth-199999",
+    "variant_group": "Spider-Man",
+    "summary": "A Queens teenager bitten by a radioactive spider, mentored by Tony Stark into the wider Avengers world, dusted in the Snap and restored five years later to help undo it.",
+    "identities": [
+      { "alias_name": "Peter Parker", "identity_type": "civilian", "is_primary": true, "description": "Queens high schooler, raised by his Aunt May." },
+      { "alias_name": "Spider-Man", "identity_type": "superhero", "is_primary": false, "description": "Web-slinging vigilante identity." }
+    ],
+    "species": [{ "name": "Human", "is_primary": true }],
+    "appearances": [
+      { "media_slug": "captain-america-civil-war", "identity_alias": "Spider-Man", "role_type": "supporting" },
+      { "media_slug": "avengers-infinity-war", "identity_alias": "Spider-Man", "role_type": "main" },
+      { "media_slug": "avengers-endgame", "identity_alias": "Spider-Man", "role_type": "main" }
+    ],
+    "portrayals": [
+      { "actor_slug": "tom-holland", "identity_alias": "Spider-Man", "media_slug": "captain-america-civil-war", "portrayal_type": "live_action", "is_recast": false },
+      { "actor_slug": "tom-holland", "identity_alias": "Spider-Man", "media_slug": "avengers-endgame", "portrayal_type": "live_action", "is_recast": false }
+    ],
+    "memberships": [
+      { "org_slug": "avengers", "org_name": "Avengers", "role": "Junior Field Agent", "is_founder": false, "joined_display": "Avengers: Infinity War", "left_display": null, "still_member": true }
+    ],
+    "powers": [
+      { "name": "Wall-Crawling", "category": "physical", "power_source": "Radioactive spider bite", "proficiency_level": 4 },
+      { "name": "Spider-Sense", "category": "physical", "power_source": "Radioactive spider bite", "proficiency_level": 4 }
+    ],
+    "items": [
+      { "name": "Iron Spider Suit", "item_type": "tech", "relationship_type": "owner" }
+    ],
+    "relationships": [
+      { "being_slug": "tony-stark", "being_name": "Tony Stark", "relationship_type": "student", "is_mutual": false }
+    ],
+    "status_history": [
+      { "status": "snapped_dusted", "effective_display": "Avengers: Infinity War", "is_permanent": false, "notes": "Dusted in Tony Stark's arms on Titan." },
+      { "status": "alive", "effective_display": "Avengers: Endgame - Hulk snap", "is_permanent": true, "notes": "Restored by the reversal snap five years later." }
+    ],
+    "tags": ["legacy-hero", "mentee"]
+  }
+]
+
+// ==========================================
+// FILE: src/components/layout/ParallelogramPanel.jsx
+// ==========================================
+
+// components/layout/ParallelogramPanel.jsx
+// -----------------------------------------------------------------------------
+// Single source of truth for the skew shape (site plan §5). CharacterCard,
+// MediaCard, TeamCard, StatusBadge, ParallelogramButton — all of them wrap
+// their content in this instead of redefining clip-path locally, so the
+// whole site stays visually consistent from one place.
+// -----------------------------------------------------------------------------
+import '../../styles/shapes.css';
+
+/**
+ * @param {'panel'|'pill'} variant - 'panel' for cards/tabs, 'pill' for small
+ *   badges/tags where a shallower skew reads better on short text.
+ * @param {boolean} glow - force the hover glow state on (e.g. for an
+ *   active/selected tab) rather than relying on :hover.
+ * @param {React.ElementType} as - render as a different element, e.g. 'button'
+ *   for ParallelogramButton, defaults to 'div'.
+ */
+export default function ParallelogramPanel({
+  variant = 'panel',
+  glow = false,
+  as: Component = 'div',
+  className = '',
+  children,
+  ...rest
+}) {
+  const shapeClass = variant === 'pill' ? 'pgram pgram-pill' : 'pgram';
+  const glowClass = glow ? 'pgram-glow-forced' : '';
+
+  return (
+    <Component className={`${shapeClass} ${glowClass} ${className}`.trim()} {...rest}>
+      <div className="pgram-inner">{children}</div>
+    </Component>
+  );
+}
+
+// ==========================================
+// FILE: src/components/layout/DiagonalDivider.jsx
+// ==========================================
+
+// components/layout/DiagonalDivider.jsx
+// -----------------------------------------------------------------------------
+// Thin diagonal red line on black, used between page sections to reinforce
+// the HUD look (site plan §1). Deliberately tiny and prop-light — it's a
+// visual beat, not a layout component.
+// -----------------------------------------------------------------------------
+import '../../styles/shapes.css';
+
+/**
+ * @param {string} label - optional short caption rendered above the line
+ *   (e.g. "PHASE 2", "SNAP VICTIMS") for section headers.
+ */
+export default function DiagonalDivider({ label, className = '' }) {
+  return (
+    <div className={`diagonal-divider-wrap ${className}`.trim()}>
+      {label && (
+        <span
+          style={{
+            color: 'var(--text-muted)',
+            fontSize: '0.75rem',
+            letterSpacing: '0.15em',
+            textTransform: 'uppercase',
+          }}
+        >
+          {label}
+        </span>
+      )}
+      <div className="diagonal-divider" role="separator" aria-hidden="true" />
+    </div>
+  );
+}
+
+// ==========================================
+// FILE: src/components/characters/StatusBadge.jsx
+// ==========================================
+
+// components/characters/StatusBadge.jsx
+// -----------------------------------------------------------------------------
+// Always reflects a character's *latest* status_changes row, never a static
+// field (site plan §5). Pass the row returned by
+// api/characters.js#getCharacterCurrentStatus — this component doesn't fetch.
+// -----------------------------------------------------------------------------
+import ParallelogramPanel from '../layout/ParallelogramPanel.jsx';
+
+// status_changes.status -> { label, color }
+const STATUS_STYLES = {
+  alive: { label: 'Alive', color: '#3ecf6e' },
+  deceased: { label: 'Deceased', color: 'var(--text-muted)' },
+  snapped_dusted: { label: 'Snapped', color: 'var(--red-glow)' },
+  resurrected: { label: 'Resurrected', color: 'var(--gold-accent)' },
+  de_aged: { label: 'De-Aged', color: '#7fb3ff' },
+  possessed: { label: 'Possessed', color: 'var(--red-primary)' },
+  brainwashed: { label: 'Brainwashed', color: 'var(--red-primary)' },
+  missing: { label: 'Missing', color: 'var(--text-muted)' },
+  unknown: { label: 'Unknown', color: 'var(--text-muted)' },
+};
+
+/** @param {{status: string, is_permanent?: boolean}} statusChange - latest status_changes row. */
+export default function StatusBadge({ statusChange }) {
+  if (!statusChange) return null;
+  const style = STATUS_STYLES[statusChange.status] ?? STATUS_STYLES.unknown;
+
+  return (
+    <ParallelogramPanel
+      variant="pill"
+      title={statusChange.is_permanent ? 'Permanent' : 'Not confirmed permanent'}
+      style={{
+        display: 'inline-block',
+        padding: '0.15rem 0.75rem',
+        fontSize: '0.75rem',
+        fontWeight: 600,
+        color: style.color,
+        borderColor: style.color,
+      }}
+    >
+      {style.label}
+    </ParallelogramPanel>
+  );
+}
+
+// ==========================================
+// FILE: src/components/shared/SearchBar.jsx
+// ==========================================
+
+// components/shared/SearchBar.jsx
+// -----------------------------------------------------------------------------
+// Global search bar (site plan §2.10 — Search tab / NavBar). Debounces
+// input, calls api/search.js#searchSuggestions for a typeahead dropdown,
+// and on submit uses resolveSearch() so an exact slug match jumps straight
+// to the entity page instead of showing a results list.
+// -----------------------------------------------------------------------------
+import { useEffect, useRef, useState } from 'react';
+import { searchSuggestions, resolveSearch, routeForResult, ENTITY_ROUTES } from '../../api/search.js';
+import ParallelogramPanel from '../layout/ParallelogramPanel.jsx';
+import Loader from './Loader.jsx';
+
+const DEBOUNCE_MS = 250;
+
+// entity_kind -> short label shown next to each suggestion row.
+const KIND_LABELS = {
+  character: 'Character',
+  identity: 'Alias',
+  media: 'Movie/Show',
+  actor: 'Actor',
+  organization: 'Team',
+};
+
+/**
+ * @param {(path: string) => void} onNavigate - called with the resolved
+ *   route (e.g. '/characters/bucky-barnes'); wire this to your router's
+ *   navigate function. Defaults to a full page redirect if not provided.
+ * @param {string} placeholder
+ * @param {boolean} autoFocus
+ */
+export default function SearchBar({ onNavigate, placeholder = 'Search characters, movies, actors…', autoFocus = false }) {
+  const [query, setQuery] = useState('');
+  const [suggestions, setSuggestions] = useState([]);
+  const [isOpen, setIsOpen] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const [error, setError] = useState(null);
+
+  const debounceRef = useRef(null);
+  const containerRef = useRef(null);
+  const requestIdRef = useRef(0);
+
+  const navigate = (path) => {
+    if (onNavigate) onNavigate(path);
+    else window.location.assign(path);
+  };
+
+  useEffect(() => {
+    if (!query.trim()) {
+      setSuggestions([]);
+      setIsOpen(false);
+      setError(null);
+      return;
+    }
+
+    clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(async () => {
+      const requestId = ++requestIdRef.current;
+      setIsLoading(true);
+      setError(null);
+      try {
+        const results = await searchSuggestions(query);
+        if (requestId !== requestIdRef.current) return; // stale response, a newer query is in flight
+        setSuggestions(results);
+        setIsOpen(true);
+        setActiveIndex(-1);
+      } catch (err) {
+        if (requestId !== requestIdRef.current) return;
+        setError('Search unavailable — try again.');
+        setSuggestions([]);
+      } finally {
+        if (requestId === requestIdRef.current) setIsLoading(false);
+      }
+    }, DEBOUNCE_MS);
+
+    return () => clearTimeout(debounceRef.current);
+  }, [query]);
+
+  // Close the dropdown on outside click.
+  useEffect(() => {
+    function handleClickOutside(e) {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setIsOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    if (!query.trim()) return;
+    setIsLoading(true);
+    setError(null);
+    try {
+      const resolved = await resolveSearch(query);
+      if (resolved.type === 'redirect') {
+        setIsOpen(false);
+        navigate(resolved.to);
+      } else {
+        setSuggestions(resolved.results);
+        setIsOpen(true);
+      }
+    } catch {
+      setError('Search unavailable — try again.');
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  function selectSuggestion(result) {
+    setIsOpen(false);
+    setQuery('');
+    navigate(routeForResult(result));
+  }
+
+  function handleKeyDown(e) {
+    if (!isOpen || suggestions.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((i) => (i + 1) % suggestions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((i) => (i <= 0 ? suggestions.length - 1 : i - 1));
+    } else if (e.key === 'Enter' && activeIndex >= 0) {
+      e.preventDefault();
+      selectSuggestion(suggestions[activeIndex]);
+    } else if (e.key === 'Escape') {
+      setIsOpen(false);
+    }
+  }
+
+  return (
+    <div ref={containerRef} style={{ position: 'relative', width: '100%', maxWidth: '28rem' }}>
+      <form onSubmit={handleSubmit} role="search">
+        <ParallelogramPanel
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            padding: '0.4rem 1rem',
+            gap: '0.5rem',
+          }}
+        >
+          <span aria-hidden="true" style={{ color: 'var(--text-muted)' }}>⌕</span>
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onFocus={() => query.trim() && setIsOpen(true)}
+            onKeyDown={handleKeyDown}
+            placeholder={placeholder}
+            autoFocus={autoFocus}
+            aria-label="Search"
+            aria-expanded={isOpen}
+            aria-autocomplete="list"
+            role="combobox"
+            style={{
+              flex: 1,
+              background: 'transparent',
+              border: 'none',
+              outline: 'none',
+              color: 'var(--text-white)',
+              fontSize: '0.95rem',
+            }}
+          />
+        </ParallelogramPanel>
+      </form>
+
+      {isOpen && (
+        <div
+          role="listbox"
+          style={{
+            position: 'absolute',
+            top: 'calc(100% + 0.4rem)',
+            left: 0,
+            right: 0,
+            zIndex: 20,
+            background: 'var(--bg-black-2)',
+            border: '1px solid var(--border-hairline)',
+            maxHeight: '20rem',
+            overflowY: 'auto',
+          }}
+        >
+          {isLoading && <Loader label="Searching" />}
+
+          {!isLoading && error && (
+            <div style={{ padding: '0.75rem 1rem', color: 'var(--red-glow)', fontSize: '0.85rem' }}>
+              {error}
+            </div>
+          )}
+
+          {!isLoading && !error && suggestions.length === 0 && (
+            <div style={{ padding: '0.75rem 1rem', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              No matches for "{query}"
+            </div>
+          )}
+
+          {!isLoading &&
+            !error &&
+            suggestions.map((result, index) => (
+              <button
+                key={`${result.entity_kind}-${result.entity_id}`}
+                role="option"
+                aria-selected={index === activeIndex}
+                onClick={() => selectSuggestion(result)}
+                onMouseEnter={() => setActiveIndex(index)}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  width: '100%',
+                  padding: '0.6rem 1rem',
+                  background: index === activeIndex ? 'rgba(179,18,27,0.15)' : 'transparent',
+                  border: 'none',
+                  borderBottom: '1px solid var(--border-hairline)',
+                  color: 'var(--text-white)',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  fontSize: '0.9rem',
+                }}
+              >
+                <span>{result.name}</span>
+                <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>
+                  {KIND_LABELS[result.entity_kind] ?? result.entity_kind}
+                </span>
+              </button>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Exported for tests/storybook that want the route map without importing api/search.js directly.
+export { ENTITY_ROUTES };
+
+// ==========================================
+// FILE: src/components/shared/Tag.jsx
+// ==========================================
+
+// components/shared/Tag.jsx
+// -----------------------------------------------------------------------------
+// Small pill used for `tags`/`being_tags`/`media_tags` rows, plus ad-hoc
+// labels like species or alignment on CharacterCard. Reuses the 'pill'
+// variant of ParallelogramPanel so it stays visually consistent with
+// StatusBadge without duplicating the shape logic.
+// -----------------------------------------------------------------------------
+import ParallelogramPanel from '../layout/ParallelogramPanel.jsx';
+
+/** @param {'neutral'|'gold'} tone - 'gold' reserved for legendary/rare tags (Infinity Stones etc). */
+export default function Tag({ tone = 'neutral', children }) {
+  const color = tone === 'gold' ? 'var(--gold-accent)' : 'var(--text-muted)';
+  return (
+    <ParallelogramPanel
+      variant="pill"
+      style={{
+        display: 'inline-block',
+        padding: '0.15rem 0.75rem',
+        fontSize: '0.75rem',
+        color,
+        borderColor: tone === 'gold' ? 'var(--gold-accent)' : undefined,
+      }}
+    >
+      {children}
+    </ParallelogramPanel>
+  );
+}
+
+// ==========================================
+// FILE: src/components/shared/Loader.jsx
+// ==========================================
+
+// components/shared/Loader.jsx
+// -----------------------------------------------------------------------------
+// Minimal loading state shown while api/ calls (via useEntity, useSearch,
+// etc.) are in flight. Kept intentionally plain — a pulsing diagonal bar
+// echoes the HUD motif without needing an image asset.
+// -----------------------------------------------------------------------------
+export default function Loader({ label = 'Loading' }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', padding: '1rem' }}
+    >
+      <div
+        style={{
+          width: '2rem',
+          height: '0.35rem',
+          background: 'var(--red-primary)',
+          transform: 'skewX(-20deg)',
+          animation: 'loader-pulse 900ms ease-in-out infinite',
+        }}
+      />
+      <span style={{ color: 'var(--text-muted)', fontSize: '0.85rem', letterSpacing: '0.08em' }}>
+        {label}…
+      </span>
+      <style>{`
+        @keyframes loader-pulse {
+          0%, 100% { opacity: 0.3; }
+          50% { opacity: 1; }
+        }
+      `}</style>
+    </div>
+  );
+}
+
+// ==========================================
+// FILE: src/components/shared/ParallelogramButton.jsx
+// ==========================================
+
+// components/shared/ParallelogramButton.jsx
+// -----------------------------------------------------------------------------
+// Standard button treatment: red glow + slight skew increase on hover, per
+// the site plan's motion spec (§1). Built on ParallelogramPanel so it never
+// drifts out of sync with cards/tabs.
+// -----------------------------------------------------------------------------
+import ParallelogramPanel from '../layout/ParallelogramPanel.jsx';
+
+/**
+ * @param {'primary'|'ghost'} tone - 'primary' fills with red-primary,
+ *   'ghost' stays transparent with just the hairline border + hover glow.
+ */
+export default function ParallelogramButton({
+  tone = 'primary',
+  disabled = false,
+  onClick,
+  children,
+  ...rest
+}) {
+  const toneStyle =
+    tone === 'primary'
+      ? { background: 'var(--red-primary)', color: 'var(--text-white)' }
+      : { background: 'transparent', color: 'var(--text-white)' };
+
+  return (
+    <ParallelogramPanel
+      as="button"
+      onClick={disabled ? undefined : onClick}
+      disabled={disabled}
+      style={{
+        ...toneStyle,
+        opacity: disabled ? 0.4 : 1,
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        padding: '0.5rem 1.25rem',
+        fontSize: '0.9rem',
+        fontWeight: 600,
+        letterSpacing: '0.04em',
+        border: 'none',
+      }}
+      {...rest}
+    >
+      {children}
+    </ParallelogramPanel>
+  );
+}
+
+// ==========================================
+// FILE: src/styles/theme.css
+// ==========================================
+
+/* styles/theme.css
+   -----------------------------------------------------------------------
+   Single source of truth for color. Every component reaches for these
+   variables instead of hardcoding hex values, so a palette tweak only
+   ever happens here.
+   ----------------------------------------------------------------------- */
+
+:root {
+  --bg-black: #0a0a0a;
+  --bg-black-2: #141414;
+
+  --red-primary: #b3121b;
+  --red-glow: #e0141d;
+
+  /* Reserve gold for Infinity Stones / legendary items only — do not use
+     it as a general accent color, it should stay rare and meaningful. */
+  --gold-accent: #d4af37;
+
+  --text-white: #f2f2f2;
+  --text-muted: #9a9a9a;
+
+  /* Derived tokens used by shapes.css / components, kept here so both
+     stay in sync with the base palette above. */
+  --border-hairline: rgba(242, 242, 242, 0.12);
+  --glow-shadow: 0 0 12px 1px var(--red-glow);
+  --skew-transition: 150ms ease-out;
+}
+
+body {
+  background: var(--bg-black);
+  color: var(--text-white);
+}
+
+// ==========================================
+// FILE: src/styles/shapes.css
+// ==========================================
+
+/* styles/shapes.css
+   -----------------------------------------------------------------------
+   Everything in the site reads as a lined parallelogram (site plan §1).
+   `.pgram` skews the outer box; `.pgram-inner` un-skews the text/content
+   inside it so labels stay legible. Compose these two classes on any
+   card/tab/button/badge instead of redefining clip-path per component.
+   ----------------------------------------------------------------------- */
+
+.pgram {
+  clip-path: polygon(4% 0, 100% 0, 96% 100%, 0 100%);
+  background: var(--bg-black-2);
+  border: 1px solid var(--border-hairline);
+  transition: box-shadow var(--skew-transition), transform var(--skew-transition);
+}
+
+.pgram-inner {
+  /* Counter-transform so inner text reads upright despite the parent's
+     skewed clip-path — the clip-path itself doesn't rotate content, but
+     components that additionally `transform: skewX()` the outer box for
+     a stronger HUD look should un-skew here. */
+  transform: skewX(0deg);
+}
+
+.pgram:hover {
+  box-shadow: var(--glow-shadow);
+  transform: skewX(-2deg);
+}
+
+/* Variant for small pill-shaped elements (StatusBadge, Tag) — a shallower
+   skew so short text doesn't look clipped. */
+.pgram-pill {
+  clip-path: polygon(8% 0, 100% 0, 92% 100%, 0 100%);
+}
+
+/* Thin diagonal red line used as a section divider, HUD-style. */
+.diagonal-divider {
+  height: 2px;
+  width: 100%;
+  background: var(--red-primary);
+  transform: skewX(-20deg);
+  transform-origin: left;
+  opacity: 0.8;
+}
+
+/* Diagonal wipe used for page transitions — toggled via a mounted/exiting class. */
+.diagonal-wipe-enter {
+  clip-path: polygon(0 0, 0 0, 0 100%, 0 100%);
+  animation: diagonal-wipe-in 250ms ease-out forwards;
+}
+
+@keyframes diagonal-wipe-in {
+  to {
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%);
+  }
+}
+
+// ==========================================
+// FILE: src/utils/slugify.js
+// ==========================================
+
+// utils/slugify.js
+// -----------------------------------------------------------------------------
+// Matches the slug convention used across the schema: lowercase, hyphenated,
+// unique per entity type (site plan §3). Kept dependency-free since it's
+// imported from both components and api/search.js.
+// -----------------------------------------------------------------------------
+
+/**
+ * 'Bucky Barnes' -> 'bucky-barnes'
+ * "Captain America: The Winter Soldier" -> 'captain-america-the-winter-soldier'
+ */
+export function slugify(input = '') {
+  return input
+    .toString()
+    .normalize('NFKD')            // split accented chars from their diacritics
+    .replace(/[\u0300-\u036f]/g, '') // drop the diacritics
+    .toLowerCase()
+    .trim()
+    .replace(/['"]/g, '')         // drop apostrophes/quotes rather than hyphenating them
+    .replace(/[^a-z0-9]+/g, '-')  // everything else becomes a hyphen
+    .replace(/^-+|-+$/g, '');     // trim leading/trailing hyphens
+}
+
+/** Inverse-ish helper for display: 'bucky-barnes' -> 'Bucky Barnes'. Not a perfect round-trip. */
+export function unslugify(slug = '') {
+  return slug
+    .split('-')
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}

@@ -1,0 +1,14 @@
+{
+  "doomsday": {
+    "counts": {
+      "alive": 4512,
+      "deceased": 342,
+      "snapped": 3810,
+      "restored": 3802
+    },
+    "snapVictims": [
+      { "being_slug": "bucky-barnes", "primary_name": "Bucky Barnes" },
+      { "being_slug": "peter-parker-mcu", "primary_name": "Peter Parker" }
+    ]
+  }
+}

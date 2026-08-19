@@ -1,0 +1,9 @@
+{
+  "nodes": [
+    { "id": 42, "slug": "bucky-barnes", "name": "Bucky Barnes", "type": "organic" },
+    { "id": 7, "slug": "steve-rogers", "name": "Steve Rogers", "type": "organic" }
+  ],
+  "links": [
+    { "source": 42, "target": 7, "type": "friend", "isMutual": true }
+  ]
+}

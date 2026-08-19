@@ -1,0 +1,27 @@
+{
+  "beings": [
+    {
+      "id": 42,
+      "slug": "bucky-barnes",
+      "primary_name": "James \"Bucky\" Barnes",
+      "being_type": "organic",
+      "alignment": "anti-hero",
+      "universe_code": "Earth-199999",
+      "species_name": "Human",
+      "birth_date_display": "March 10, 1917",
+      "summary": "Former WWII soldier and best friend to Steve Rogers, captured and brainwashed by HYDRA into the lethal assassin known as the Winter Soldier. Eventually broke his programming and joined the Avengers.",
+      "image_url": "https://example.com/bucky.jpg"
+    },
+    {
+      "id": 7,
+      "slug": "steve-rogers",
+      "primary_name": "Steve Rogers",
+      "being_type": "organic",
+      "alignment": "hero",
+      "universe_code": "Earth-199999",
+      "species_name": "Human",
+      "birth_date_display": "July 4, 1918",
+      "summary": "The first Avenger."
+    }
+  ]
+}

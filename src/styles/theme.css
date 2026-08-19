@@ -1,0 +1,31 @@
+:root {
+  /* Color Palette */
+  --bg-black: #0a0a0a;
+  --bg-black-2: #141414;
+  --bg-black-3: #1f1f1f;
+  
+  --red-primary: #b3121b;
+  --red-glow: #e0141d;
+  --red-dark: #630a0f;
+  
+  --gold-accent: #d4af37;
+  --gold-glow: #f9d71c;
+  
+  --text-white: #f2f2f2;
+  --text-muted: #9a9a9a;
+  --text-dark: #333333;
+
+  /* Typography */
+  --font-main: 'Rajdhani', 'Segoe UI', Roboto, Helvetica, sans-serif;
+  --font-mono: 'Fira Code', 'Courier New', monospace;
+  
+  /* Motion & Layout */
+  --transition-speed: 0.3s cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  --page-max-width: 1400px;
+  
+  /* Z-Index Layers */
+  --z-background: -1;
+  --z-base: 1;
+  --z-nav: 100;
+  --z-modal: 1000;
+}
